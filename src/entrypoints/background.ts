@@ -1,7 +1,7 @@
 import BookmarkService from '../utils/services'
 import { Setting } from '../utils/setting'
 import iconLogo from '../assets/icon.png'
-import { OperType, BookmarkInfo, SyncDataInfo, RootBookmarksType, BrowserType } from '../utils/models'
+import { OperType, BookmarkInfo, SyncDataInfo, RootBookmarksType } from '../utils/models'
 import { Bookmarks } from 'wxt/browser'
 
 interface FlatBookmarkEntry {
@@ -10,17 +10,40 @@ interface FlatBookmarkEntry {
     folderPath: string[];
 }
 
+interface RootLike {
+    id?: string;
+    title?: string;
+}
+
+interface RootFolderContext {
+    roots: Bookmarks.BookmarkTreeNode[];
+    map: Record<string, string>;
+}
+
 export default defineBackground(() => {
 
   browser.runtime.onInstalled.addListener(c => {
   });
 
   let curOperType = OperType.NONE;
-  let curBrowserType = BrowserType.CHROME;
+
+  async function notify(title: string, message: string) {
+    try {
+      await browser.notifications.create({
+        type: "basic",
+        iconUrl: iconLogo,
+        title,
+        message
+      });
+    } catch (error) {
+      console.error("notification failed", error);
+    }
+  }
+
   browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.name === 'upload') {
       curOperType = OperType.SYNC
-      uploadBookmarks().then(() => {
+      uploadBookmarks().catch(e => console.error(e)).then(() => {
         curOperType = OperType.NONE
         browser.action.setBadgeText({ text: "" });
         refreshLocalCount();
@@ -29,7 +52,7 @@ export default defineBackground(() => {
     }
     if (msg.name === 'download') {
       curOperType = OperType.SYNC
-      downloadBookmarks().then(() => {
+      downloadBookmarks().catch(e => console.error(e)).then(() => {
         curOperType = OperType.NONE
         browser.action.setBadgeText({ text: "" });
         refreshLocalCount();
@@ -38,7 +61,7 @@ export default defineBackground(() => {
     }
     if (msg.name === 'mergeToLocal') {
       curOperType = OperType.SYNC
-      mergeToLocal().then(() => {
+      mergeToLocal().catch(e => console.error(e)).then(() => {
         curOperType = OperType.NONE
         browser.action.setBadgeText({ text: "" });
         refreshLocalCount();
@@ -47,7 +70,7 @@ export default defineBackground(() => {
     }
     if (msg.name === 'mergeToCloud') {
       curOperType = OperType.SYNC
-      mergeToCloud().then(() => {
+      mergeToCloud().catch(e => console.error(e)).then(() => {
         curOperType = OperType.NONE
         browser.action.setBadgeText({ text: "" });
         refreshLocalCount();
@@ -135,23 +158,13 @@ export default defineBackground(() => {
       const count = getBookmarkCount(syncdata.bookmarks);
       await browser.storage.local.set({ remoteCount: count });
       if (setting.enableNotify) {
-        await browser.notifications.create({
-          type: "basic",
-          iconUrl: iconLogo,
-          title: browser.i18n.getMessage('uploadBookmarks'),
-          message: browser.i18n.getMessage('success')
-        });
+        await notify(browser.i18n.getMessage('uploadBookmarks'), browser.i18n.getMessage('success'));
       }
 
     }
     catch (error: any) {
       console.error(error);
-      await browser.notifications.create({
-        type: "basic",
-        iconUrl: iconLogo,
-        title: browser.i18n.getMessage('uploadBookmarks'),
-        message: `${browser.i18n.getMessage('error')}：${error.message}`
-      });
+      await notify(browser.i18n.getMessage('uploadBookmarks'), `${browser.i18n.getMessage('error')}：${error.message}`);
     }
   }
   async function downloadBookmarks() {
@@ -162,56 +175,36 @@ export default defineBackground(() => {
         let syncdata: SyncDataInfo = JSON.parse(gist);
         if (syncdata.bookmarks == undefined || syncdata.bookmarks.length == 0) {
           if (setting.enableNotify) {
-            await browser.notifications.create({
-              type: "basic",
-              iconUrl: iconLogo,
-              title: browser.i18n.getMessage('downloadBookmarks'),
-              message: `${browser.i18n.getMessage('error')}：Gist File ${setting.gistFileName} is NULL`
-            });
+            await notify(browser.i18n.getMessage('downloadBookmarks'), `${browser.i18n.getMessage('error')}：Gist File ${setting.gistFileName} is NULL`);
           }
           return;
         }
+        // Resolve the local root folders before touching anything, so a failed
+        // lookup cannot leave the user with an emptied bookmark tree.
+        let rootContext = await getRootFolderContext();
         await clearBookmarkTree();
-        await createBookmarkTree(syncdata.bookmarks);
+        let result = await createBookmarkTree(syncdata.bookmarks, rootContext);
+        if (result.failed > 0 && result.created === 0) {
+          throw new Error(`Failed to create bookmarks (${result.failed} errors)`);
+        }
         const count = getBookmarkCount(syncdata.bookmarks);
         await browser.storage.local.set({ remoteCount: count });
         if (setting.enableNotify) {
-          await browser.notifications.create({
-            type: "basic",
-            iconUrl: iconLogo,
-            title: browser.i18n.getMessage('downloadBookmarks'),
-            message: browser.i18n.getMessage('success')
-          });
+          await notify(browser.i18n.getMessage('downloadBookmarks'), browser.i18n.getMessage('success'));
         }
       }
       else {
-        await browser.notifications.create({
-          type: "basic",
-          iconUrl: iconLogo,
-          title: browser.i18n.getMessage('downloadBookmarks'),
-          message: `${browser.i18n.getMessage('error')}：Gist File ${setting.gistFileName} Not Found`
-        });
+        await notify(browser.i18n.getMessage('downloadBookmarks'), `${browser.i18n.getMessage('error')}：Gist File ${setting.gistFileName} Not Found`);
       }
     }
     catch (error: any) {
       console.error(error);
-      await browser.notifications.create({
-        type: "basic",
-        iconUrl: iconLogo,
-        title: browser.i18n.getMessage('downloadBookmarks'),
-        message: `${browser.i18n.getMessage('error')}：${error.message}`
-      });
+      await notify(browser.i18n.getMessage('downloadBookmarks'), `${browser.i18n.getMessage('error')}：${error.message}`);
     }
   }
 
   async function getBookmarks() {
     let bookmarkTree: BookmarkInfo[] = await browser.bookmarks.getTree();
-    if (bookmarkTree && bookmarkTree[0].id === "root________") {
-      curBrowserType = BrowserType.FIREFOX;
-    }
-    else {
-      curBrowserType = BrowserType.CHROME;
-    }
     return bookmarkTree;
   }
 
@@ -237,7 +230,11 @@ export default defineBackground(() => {
       if (tempNodes.length > 0) {
         for (let node of tempNodes) {
           if (node.id) {
-            await browser.bookmarks.removeTree(node.id)
+            try {
+              await browser.bookmarks.removeTree(node.id)
+            } catch (removeError) {
+              console.error("remove bookmark failed", node.id, removeError);
+            }
           }
         }
       }
@@ -261,52 +258,26 @@ export default defineBackground(() => {
     }
   }
 
-  async function createBookmarkTree(bookmarkList: BookmarkInfo[] | undefined) {
+  async function createBookmarkTree(bookmarkList: BookmarkInfo[] | undefined, rootContext: RootFolderContext): Promise<{ created: number, failed: number }> {
+    let created = 0;
+    let failed = 0;
     if (bookmarkList == null) {
-      return;
+      return { created, failed };
     }
     for (let i = 0; i < bookmarkList.length; i++) {
       let node = bookmarkList[i];
-      if (node.title == RootBookmarksType.MenuFolder
-        || node.title == RootBookmarksType.MobileFolder
-        || node.title == RootBookmarksType.ToolbarFolder
-        || node.title == RootBookmarksType.UnfiledFolder) {
-        if (curBrowserType == BrowserType.FIREFOX) {
-          switch (node.title) {
-            case RootBookmarksType.MenuFolder:
-              node.children?.forEach(c => c.parentId = "menu________");
-              break;
-            case RootBookmarksType.MobileFolder:
-              node.children?.forEach(c => c.parentId = "mobile______");
-              break;
-            case RootBookmarksType.ToolbarFolder:
-              node.children?.forEach(c => c.parentId = "toolbar_____");
-              break;
-            case RootBookmarksType.UnfiledFolder:
-              node.children?.forEach(c => c.parentId = "unfiled_____");
-              break;
-            default:
-              node.children?.forEach(c => c.parentId = "unfiled_____");
-              break;
-          }
+      let rootName = canonicalRootTitle(node.title);
+      if (rootName) {
+        let parentId = resolveRootId(rootContext, rootName);
+        if (parentId) {
+          node.children?.forEach(c => c.parentId = parentId);
+          let result = await createBookmarkTree(node.children, rootContext);
+          created += result.created;
+          failed += result.failed;
         } else {
-          switch (node.title) {
-            case RootBookmarksType.MobileFolder:
-              node.children?.forEach(c => c.parentId = "3");
-              break;
-            case RootBookmarksType.ToolbarFolder:
-              node.children?.forEach(c => c.parentId = "1");
-              break;
-            case RootBookmarksType.UnfiledFolder:
-            case RootBookmarksType.MenuFolder:
-              node.children?.forEach(c => c.parentId = "2");
-              break;
-            default:
-              node.children?.forEach(c => c.parentId = "2");
-              break;
-          }
+          console.error(`Root folder not found: ${rootName}`);
+          failed += getBookmarkCount(node.children);
         }
-        await createBookmarkTree(node.children);
         continue;
       }
 
@@ -318,14 +289,19 @@ export default defineBackground(() => {
           title: node.title,
           url: node.url
         });
+        created++;
       } catch (err) {
-        console.error(res, err);
+        failed++;
+        console.error(node, err);
       }
       if (res.id && node.children && node.children.length > 0) {
         node.children.forEach(c => c.parentId = res.id);
-        await createBookmarkTree(node.children);
+        let result = await createBookmarkTree(node.children, rootContext);
+        created += result.created;
+        failed += result.failed;
       }
     }
+    return { created, failed };
   }
 
   function getBookmarkCount(bookmarkList: BookmarkInfo[] | undefined) {
@@ -367,25 +343,150 @@ export default defineBackground(() => {
   }
 
 
+  function canonicalRootTitle(title?: string): RootBookmarksType | undefined {
+    switch (title) {
+      case RootBookmarksType.MenuFolder:
+        return RootBookmarksType.MenuFolder;
+      case RootBookmarksType.ToolbarFolder:
+        return RootBookmarksType.ToolbarFolder;
+      case RootBookmarksType.UnfiledFolder:
+        return RootBookmarksType.UnfiledFolder;
+      case RootBookmarksType.MobileFolder:
+        return RootBookmarksType.MobileFolder;
+      default:
+        return undefined;
+    }
+  }
+
+  /*
+   * Chromium does not guarantee the permanent folder IDs ("1", "2", "3").
+   * Older builds use them, but newer builds allocate arbitrary IDs, and
+   * Chromium-based forks may differ too. Resolve the permanent folders from
+   * the tree shape instead: Firefox exposes stable IDs, Chromium always keeps
+   * the local bookmark bar / other bookmarks / mobile bookmarks first and in
+   * that order. Known IDs and titles are still preferred when present.
+   */
+  function buildRootTypeMap(roots: RootLike[]): Record<string, string> {
+    let map: Record<string, string> = {};
+    const assign = (name: RootBookmarksType, id?: string) => {
+      if (id && !map[name]) {
+        map[name] = id;
+      }
+    };
+    let isFirefox = roots.some(r =>
+      r.id === "root________"
+      || r.id === "menu________"
+      || r.id === "toolbar_____"
+      || r.id === "unfiled_____"
+      || r.id === "mobile______");
+
+    for (let root of roots) {
+      switch (root.id) {
+        case "menu________":
+          assign(RootBookmarksType.MenuFolder, root.id);
+          break;
+        case "toolbar_____":
+          assign(RootBookmarksType.ToolbarFolder, root.id);
+          break;
+        case "unfiled_____":
+          assign(RootBookmarksType.UnfiledFolder, root.id);
+          break;
+        case "mobile______":
+          assign(RootBookmarksType.MobileFolder, root.id);
+          break;
+        case "1":
+          assign(RootBookmarksType.ToolbarFolder, root.id);
+          break;
+        case "2":
+          assign(RootBookmarksType.UnfiledFolder, root.id);
+          assign(RootBookmarksType.MenuFolder, root.id);
+          break;
+        case "3":
+          assign(RootBookmarksType.MobileFolder, root.id);
+          break;
+      }
+    }
+
+    if (!isFirefox) {
+      if (roots[0]) {
+        assign(RootBookmarksType.ToolbarFolder, roots[0].id);
+      }
+      if (roots[1]) {
+        assign(RootBookmarksType.UnfiledFolder, roots[1].id);
+        assign(RootBookmarksType.MenuFolder, roots[1].id);
+      }
+      if (roots[2]) {
+        assign(RootBookmarksType.MobileFolder, roots[2].id);
+      }
+    }
+
+    for (let root of roots) {
+      let name = canonicalRootTitle(root.title);
+      if (name) {
+        assign(name, root.id);
+      }
+    }
+    if (!map[RootBookmarksType.MenuFolder] && map[RootBookmarksType.UnfiledFolder]) {
+      map[RootBookmarksType.MenuFolder] = map[RootBookmarksType.UnfiledFolder];
+    }
+    return map;
+  }
+
+  function typeByRootId(roots: RootLike[]): Record<string, RootBookmarksType> {
+    let map = buildRootTypeMap(roots);
+    let reverse: Record<string, RootBookmarksType> = {};
+    // UnfiledFolder last so it wins when Chromium shares one folder for
+    // "menu" and "other" bookmarks.
+    let order = [
+      RootBookmarksType.MenuFolder,
+      RootBookmarksType.ToolbarFolder,
+      RootBookmarksType.MobileFolder,
+      RootBookmarksType.UnfiledFolder
+    ];
+    for (let name of order) {
+      let id = map[name];
+      if (id) {
+        reverse[id] = name;
+      }
+    }
+    return reverse;
+  }
+
+  function makeRootFolderContext(tree: { children?: RootLike[] }[]): RootFolderContext {
+    let roots = (tree[0]?.children ?? []) as Bookmarks.BookmarkTreeNode[];
+    return {
+      roots: roots,
+      map: buildRootTypeMap(roots)
+    };
+  }
+
+  async function getRootFolderContext(): Promise<RootFolderContext> {
+    let tree = await browser.bookmarks.getTree();
+    return makeRootFolderContext(tree);
+  }
+
+  function resolveRootId(context: RootFolderContext, rootName: string): string | undefined {
+    let id = context.map[rootName];
+    if (id) {
+      return id;
+    }
+    let byTitle = context.roots.find(r => r.title === rootName);
+    if (byTitle) {
+      return byTitle.id;
+    }
+    return context.map[RootBookmarksType.UnfiledFolder]
+      || context.map[RootBookmarksType.ToolbarFolder]
+      || context.roots[0]?.id;
+  }
+
   function formatBookmarks(bookmarks: BookmarkInfo[]): BookmarkInfo[] | undefined {
-    if (bookmarks[0].children) {
-      for (let a of bookmarks[0].children) {
-        switch (a.id) {
-          case "1":
-          case "toolbar_____":
-            a.title = RootBookmarksType.ToolbarFolder;
-            break;
-          case "menu________":
-            a.title = RootBookmarksType.MenuFolder;
-            break;
-          case "2":
-          case "unfiled_____":
-            a.title = RootBookmarksType.UnfiledFolder;
-            break;
-          case "3":
-          case "mobile______":
-            a.title = RootBookmarksType.MobileFolder;
-            break;
+    let roots = bookmarks[0]?.children;
+    if (roots) {
+      let reverse = typeByRootId(roots);
+      for (let a of roots) {
+        let name = (a.id && reverse[a.id]) || canonicalRootTitle(a.title);
+        if (name) {
+          a.title = name;
         }
       }
     }
@@ -478,32 +579,20 @@ export default defineBackground(() => {
     return buildTreeFromFlatEntries(baseEntries);
   }
 
-  async function getRootFolderId(rootName: string): Promise<string> {
-    let tree = await browser.bookmarks.getTree();
-    let rootChildren = tree[0].children || [];
-    for (let root of rootChildren) {
-      if ((root.id === "1" || root.id === "toolbar_____") && rootName === RootBookmarksType.ToolbarFolder) return root.id;
-      if (root.id === "menu________" && rootName === RootBookmarksType.MenuFolder) return root.id;
-      if ((root.id === "2" || root.id === "unfiled_____") && (rootName === RootBookmarksType.UnfiledFolder || rootName === RootBookmarksType.MenuFolder)) return root.id;
-      if ((root.id === "3" || root.id === "mobile______") && rootName === RootBookmarksType.MobileFolder) return root.id;
-    }
-    for (let root of rootChildren) {
-      if (root.title === rootName) return root.id;
-    }
-    throw new Error(`Root folder not found: ${rootName}`);
-  }
-
-  async function createBookmarkWithPath(folderPath: string[], title: string, url: string) {
+  async function createBookmarkWithPath(folderPath: string[], title: string, url: string, rootContext: RootFolderContext) {
     let rootName = folderPath[0];
-    let parentId = await getRootFolderId(rootName);
+    let parentId = resolveRootId(rootContext, rootName);
+    if (!parentId) {
+      throw new Error(`Root folder not found: ${rootName}`);
+    }
     for (let i = 1; i < folderPath.length; i++) {
       let folderName = folderPath[i];
-      let children = await browser.bookmarks.getChildren(parentId);
-      let existing = children.find(c => c.title === folderName && !c.url);
+      let children: Bookmarks.BookmarkTreeNode[] = await browser.bookmarks.getChildren(parentId);
+      let existing = children.find((c: Bookmarks.BookmarkTreeNode) => c.title === folderName && !c.url);
       if (existing) {
         parentId = existing.id;
       } else {
-        let newFolder = await browser.bookmarks.create({ parentId: parentId, title: folderName });
+        let newFolder: Bookmarks.BookmarkTreeNode = await browser.bookmarks.create({ parentId: parentId, title: folderName });
         parentId = newFolder.id;
       }
     }
@@ -525,27 +614,20 @@ export default defineBackground(() => {
       let gist = await BookmarkService.get();
       if (!gist) {
         if (setting.enableNotify) {
-          await browser.notifications.create({
-            type: "basic", iconUrl: iconLogo,
-            title: browser.i18n.getMessage('mergeToLocal'),
-            message: `${browser.i18n.getMessage('error')}: Gist file is null`
-          });
+          await notify(browser.i18n.getMessage('mergeToLocal'), `${browser.i18n.getMessage('error')}: Gist file is null`);
         }
         return;
       }
       let syncdata: SyncDataInfo = JSON.parse(gist);
       if (!syncdata.bookmarks || syncdata.bookmarks.length === 0) {
         if (setting.enableNotify) {
-          await browser.notifications.create({
-            type: "basic", iconUrl: iconLogo,
-            title: browser.i18n.getMessage('mergeToLocal'),
-            message: `${browser.i18n.getMessage('error')}: No remote bookmarks`
-          });
+          await notify(browser.i18n.getMessage('mergeToLocal'), `${browser.i18n.getMessage('error')}: No remote bookmarks`);
         }
         return;
       }
       let remoteEntries = flattenBookmarkTree(syncdata.bookmarks);
       // Batch-collect all local bookmark URLs instead of per-item search
+      let rootContext = await getRootFolderContext();
       let bookmarks = await getBookmarks();
       let localTree = formatBookmarks(bookmarks) || [];
       let localEntries = flattenBookmarkTree(localTree);
@@ -557,26 +639,18 @@ export default defineBackground(() => {
       for (let entry of remoteEntries) {
         if (!entry.url) continue;
         if (!localUrls.has(entry.url)) {
-          await createBookmarkWithPath(entry.folderPath, entry.title, entry.url);
+          await createBookmarkWithPath(entry.folderPath, entry.title, entry.url, rootContext);
           addedCount++;
         }
       }
       const count = getBookmarkCount(syncdata.bookmarks);
       await browser.storage.local.set({ remoteCount: count });
       if (setting.enableNotify) {
-        await browser.notifications.create({
-          type: "basic", iconUrl: iconLogo,
-          title: browser.i18n.getMessage('mergeToLocal'),
-          message: `${browser.i18n.getMessage('success')} (${addedCount})`
-        });
+        await notify(browser.i18n.getMessage('mergeToLocal'), `${browser.i18n.getMessage('success')} (${addedCount})`);
       }
     } catch (error: any) {
       console.error(error);
-      await browser.notifications.create({
-        type: "basic", iconUrl: iconLogo,
-        title: browser.i18n.getMessage('mergeToLocal'),
-        message: `${browser.i18n.getMessage('error')}: ${error.message}`
-      });
+      await notify(browser.i18n.getMessage('mergeToLocal'), `${browser.i18n.getMessage('error')}: ${error.message}`);
     }
   }
 
@@ -619,19 +693,11 @@ export default defineBackground(() => {
       const count = getBookmarkCount(mergedTree);
       await browser.storage.local.set({ remoteCount: count });
       if (setting.enableNotify) {
-        await browser.notifications.create({
-          type: "basic", iconUrl: iconLogo,
-          title: browser.i18n.getMessage('mergeToCloud'),
-          message: browser.i18n.getMessage('success')
-        });
+        await notify(browser.i18n.getMessage('mergeToCloud'), browser.i18n.getMessage('success'));
       }
     } catch (error: any) {
       console.error(error);
-      await browser.notifications.create({
-        type: "basic", iconUrl: iconLogo,
-        title: browser.i18n.getMessage('mergeToCloud'),
-        message: `${browser.i18n.getMessage('error')}: ${error.message}`
-      });
+      await notify(browser.i18n.getMessage('mergeToCloud'), `${browser.i18n.getMessage('error')}: ${error.message}`);
     }
   }
 
